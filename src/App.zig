@@ -15,7 +15,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Thread = std.Thread;
-const RwLock = Thread.RwLock;
 
 const zap = @import("zap.zig");
 const Request = zap.Request;
@@ -49,6 +48,7 @@ pub fn Create(
         // we make the following fields static so we can access them from a
         // context-free, pure zap request handler
         const InstanceData = struct {
+            io: std.Io = undefined,
             context: *Context = undefined,
             gpa: Allocator = undefined,
             opts: AppOpts = undefined,
@@ -56,7 +56,7 @@ pub fn Create(
 
             there_can_be_only_one: bool = false,
             track_arenas: std.AutoHashMapUnmanaged(Thread.Id, ArenaAllocator) = .empty,
-            track_arena_lock: RwLock = .{},
+            track_arena_lock: std.Io.RwLock = .init,
 
             /// the internal http listener
             listener: HttpListener = undefined,
@@ -192,21 +192,21 @@ pub fn Create(
                         }
 
                         // now check parameters
-                        const params = method_info.@"fn".params;
-                        if (params.len != params_to_check.len) {
+                        const param_types = method_info.@"fn".param_types;
+                        if (param_types.len != params_to_check.len) {
                             @compileError(std.fmt.comptimePrint(
                                 "Expected method `{s}.{s}` to have {d} parameters, got {d}",
                                 .{
                                     @typeName(T),
                                     method,
                                     params_to_check.len,
-                                    params.len,
+                                    param_types.len,
                                 },
                             ));
                         }
 
                         inline for (params_to_check, 0..) |param_type_expected, i| {
-                            if (params[i].type.? != param_type_expected) {
+                            if (param_types[i].? != param_type_expected) {
                                 @compileError(std.fmt.comptimePrint(
                                     "Expected parameter {d} of method {s}.{s} to be {s}, got {s}",
                                     .{
@@ -214,7 +214,7 @@ pub fn Create(
                                         @typeName(T),
                                         method,
                                         @typeName(param_type_expected),
-                                        @typeName(params[i].type.?),
+                                        @typeName(param_types[i].?),
                                     },
                                 ));
                             }
@@ -331,10 +331,11 @@ pub fn Create(
             tls: ?zap.Tls = null,
         };
 
-        pub fn init(gpa_: Allocator, context_: *Context, opts_: AppOpts) !void {
+        pub fn init(io_: std.Io, gpa_: Allocator, context_: *Context, opts_: AppOpts) !void {
             if (_static.there_can_be_only_one) {
                 return error.OnlyOneAppAllowed;
             }
+            _static.io = io_;
             _static.context = context_;
             _static.gpa = gpa_;
             _static.opts = opts_;
@@ -377,8 +378,8 @@ pub fn Create(
             }
             _static.endpoints.deinit(_static.gpa);
 
-            _static.track_arena_lock.lock();
-            defer _static.track_arena_lock.unlock();
+            _static.track_arena_lock.lockUncancelable(_static.io);
+            defer _static.track_arena_lock.unlock(_static.io);
 
             var it = _static.track_arenas.valueIterator();
             while (it.next()) |arena| {
@@ -404,14 +405,14 @@ pub fn Create(
 
         pub fn get_arena() !*ArenaAllocator {
             const thread_id = std.Thread.getCurrentId();
-            _static.track_arena_lock.lockShared();
+            _static.track_arena_lock.lockSharedUncancelable(_static.io);
             if (_static.track_arenas.getPtr(thread_id)) |arena| {
-                _static.track_arena_lock.unlockShared();
+                _static.track_arena_lock.unlockShared(_static.io);
                 return arena;
             } else {
-                _static.track_arena_lock.unlockShared();
-                _static.track_arena_lock.lock();
-                defer _static.track_arena_lock.unlock();
+                _static.track_arena_lock.unlockShared(_static.io);
+                _static.track_arena_lock.lockUncancelable(_static.io);
+                defer _static.track_arena_lock.unlock(_static.io);
                 const arena = ArenaAllocator.init(_static.gpa);
                 try _static.track_arenas.put(_static.gpa, thread_id, arena);
                 return _static.track_arenas.getPtr(thread_id).?;

@@ -15,16 +15,23 @@ var read_len: ?usize = null;
 const testfile = @embedFile("testfile.txt");
 
 fn makeRequest(a: std.mem.Allocator, url: []const u8) !void {
-    var http_client: std.http.Client = .{ .allocator = a };
+    var threaded: std.Io.Threaded = .init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var http_client: std.http.Client = .{ .allocator = a, .io = io };
     defer http_client.deinit();
-    var response = std.ArrayList(u8).init(a);
-    defer response.deinit();
+
+    var response_writer = std.Io.Writer.Allocating.init(a);
+    defer response_writer.deinit();
+
     _ = try http_client.fetch(.{
         .location = .{ .url = url },
-        .response_storage = .{ .dynamic = &response },
+        .response_writer = &response_writer.writer,
     });
-    read_len = response.items.len;
-    @memcpy(buffer[0..read_len.?], response.items);
+
+    const response_text = response_writer.written();
+    read_len = response_text.len;
+    @memcpy(buffer[0..read_len.?], response_text);
 
     zap.stop();
 }

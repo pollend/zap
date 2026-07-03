@@ -16,29 +16,30 @@ pub const std_options: std.Options = .{
 };
 
 // We send ourselves a request
-fn makeRequest(a: std.mem.Allocator, url: []const u8) !void {
-    const uri = try std.Uri.parse(url);
-
-    var http_client: std.http.Client = .{ .allocator = a };
+fn makeRequest(io: std.Io, a: std.mem.Allocator, url: []const u8) !void {
+    var http_client: std.http.Client = .{ .allocator = a, .io = io };
     defer http_client.deinit();
 
-    var server_header_buffer: [2048]u8 = undefined;
-    var req = try http_client.open(.GET, uri, .{
-        .server_header_buffer = &server_header_buffer,
+    const response = try http_client.fetch(.{
+        .location = .{ .url = url },
+        .method = .GET,
+        .payload = null,
+        .keep_alive = false,
     });
-    defer req.deinit();
-
-    try req.send();
-    try req.wait();
+    if (response.status.class() != .success) {
+        std.debug.print("HTTP Error: {?s}", .{response.status.phrase()});
+    }
 }
 
-fn makeRequestThread(a: std.mem.Allocator, url: []const u8) !std.Thread {
-    return try std.Thread.spawn(.{}, makeRequest, .{ a, url });
+fn makeRequestThread(io: std.Io, a: std.mem.Allocator, url: []const u8) !std.Thread {
+    return try std.Thread.spawn(.{}, makeRequest, .{ io, a, url });
 }
 
 // here we go
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+
+    var gpa = std.heap.DebugAllocator(.{
         .thread_safe = true,
     }){};
     defer _ = gpa.detectLeaks();
@@ -95,7 +96,7 @@ pub fn main() !void {
             std.debug.print("\n", .{});
 
             // iterate over all params
-            const params = try r.parametersToOwnedList(alloc);
+            var params = try r.parametersToOwnedList(alloc);
             defer params.deinit();
             for (params.items) |kv| {
                 std.log.info("Param `{s}` is {any}", .{ kv.key, kv.value });
@@ -139,7 +140,7 @@ pub fn main() !void {
     try listener.listen();
     std.log.info("\n\nTerminate with CTRL+C or by sending query param terminate=true", .{});
 
-    const thread = try makeRequestThread(allocator, "http://127.0.0.1:3000/?one=1&two=2&string=hello+world&float=6.28&bool=true");
+    const thread = try makeRequestThread(io, allocator, "http://127.0.0.1:3000/?one=1&two=2&string=hello+world&float=6.28&bool=true");
     defer thread.join();
     zap.start(.{
         .threads = 1,
