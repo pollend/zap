@@ -1,8 +1,9 @@
 const std = @import("std");
 
+io: std.Io = undefined,
 alloc: std.mem.Allocator = undefined,
 users: std.AutoHashMap(usize, InternalUser) = undefined,
-lock: std.Thread.Mutex = undefined,
+lock: std.Io.Mutex = .init,
 count: usize = 0,
 
 pub const Users = @This();
@@ -21,11 +22,12 @@ pub const User = struct {
     last_name: []const u8,
 };
 
-pub fn init(a: std.mem.Allocator) Users {
+pub fn init(io: std.Io, a: std.mem.Allocator) Users {
     return .{
+        .io = io,
         .alloc = a,
         .users = std.AutoHashMap(usize, InternalUser).init(a),
-        .lock = std.Thread.Mutex{},
+        .lock = .init,
     };
 }
 
@@ -51,8 +53,8 @@ pub fn addByName(self: *Users, first: ?[]const u8, last: ?[]const u8) !usize {
     }
 
     // We lock only on insertion, deletion, and listing
-    self.lock.lock();
-    defer self.lock.unlock();
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
     user.id = self.count + 1;
     if (self.users.put(user.id, user)) {
         self.count += 1;
@@ -66,8 +68,8 @@ pub fn addByName(self: *Users, first: ?[]const u8, last: ?[]const u8) !usize {
 
 pub fn delete(self: *Users, id: usize) bool {
     // We lock only on insertion, deletion, and listing
-    self.lock.lock();
-    defer self.lock.unlock();
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
 
     const ret = self.users.remove(id);
     if (ret) {
@@ -113,25 +115,26 @@ pub fn update(
 }
 
 pub fn toJSON(self: *Users) ![]const u8 {
-    self.lock.lock();
-    defer self.lock.unlock();
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
 
     // We create a User list that's JSON-friendly
     // NOTE: we could also implement the whole JSON writing ourselves here,
     // working directly with InternalUser elements of the users hashmap.
     // might actually save some memory
     // TODO: maybe do it directly with the user.items
-    var l: std.ArrayList(User) = std.ArrayList(User).init(self.alloc);
-    defer l.deinit();
+    var l: std.ArrayList(User) = std.ArrayList(User).empty;
+    defer l.deinit(self.alloc);
 
     // the potential race condition is fixed by jsonifying with the mutex locked
     var it = JsonUserIteratorWithRaceCondition.init(&self.users);
     while (it.next()) |user| {
-        try l.append(user);
+        try l.append(self.alloc, user);
     }
     std.debug.assert(self.users.count() == l.items.len);
     std.debug.assert(self.count == l.items.len);
-    return std.json.stringifyAlloc(self.alloc, l.items, .{});
+
+    return std.json.Stringify.valueAlloc(self.alloc, l.items, .{});
 }
 
 //
@@ -157,8 +160,8 @@ pub fn listWithRaceCondition(self: *Users, out: *std.ArrayList(User)) !void {
     // So, to mitigate that, either:
     // - [x] listing and converting to JSON must become one locked operation
     // - or: the iterator must make copies of the strings
-    self.lock.lock();
-    defer self.lock.unlock();
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
     var it = JsonUserIteratorWithRaceCondition.init(&self.users);
     while (it.next()) |user| {
         try out.append(user);

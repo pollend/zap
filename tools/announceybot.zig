@@ -25,7 +25,7 @@ fn usage() void {
         \\
         \\    release-notes: print release notes for the given git tag
         \\
-        \\    update-readme: modify the README.md to the latest build.zig.zon 
+        \\    update-readme: modify the README.md to the latest build.zig.zon
         \\                   instructions
     ;
     std.debug.print("{s}", .{message});
@@ -33,17 +33,23 @@ fn usage() void {
     std.process.exit(1);
 }
 
-var general_purpose_allocator = std.heap.GeneralPurposeAllocator(.{}){};
+var general_purpose_allocator = std.heap.DebugAllocator(.{}){};
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     const gpa = general_purpose_allocator.allocator();
+    const io = init.io;
     defer _ = general_purpose_allocator.deinit();
 
     var arena_instance = std.heap.ArenaAllocator.init(gpa);
     defer arena_instance.deinit();
     const arena = arena_instance.allocator();
 
-    const args = try std.process.argsAlloc(arena);
+    var args_list: std.ArrayList([:0]const u8) = .empty;
+    {
+        var args_it: std.process.Args.Iterator = .init(init.minimal.args);
+        while (args_it.next()) |a| try args_list.append(arena, a);
+    }
+    const args = args_list.items;
     if (args.len < 3) {
         // includes help command :-)
         return usage();
@@ -57,20 +63,24 @@ pub fn main() !void {
     }
 
     if (std.mem.eql(u8, command, "announce")) {
-        return command_announce(gpa, tagname);
+        const url = init.environ_map.get("WEBHOOK_URL") orelse {
+            std.debug.print("WEBHOOK_URL environment variable not set!\n", .{});
+            std.process.exit(1);
+        };
+        return command_announce(io, gpa, url, tagname);
     }
 
     if (std.mem.eql(u8, command, "release-notes")) {
-        return command_releasenotes(gpa, tagname);
+        return command_releasenotes(io, gpa, tagname);
     }
 
     if (std.mem.eql(u8, command, "update-readme")) {
-        return command_update_readme(gpa, tagname);
+        return command_update_readme(io, gpa, tagname);
     }
 
     // undocumented commands
     if (std.mem.eql(u8, command, "tag-annotation")) {
-        const annotation = try get_tag_annotation(gpa, tagname);
+        const annotation = try get_tag_annotation(io, gpa, tagname);
         defer gpa.free(annotation);
         std.debug.print("{s}\n", .{annotation});
         return;
@@ -81,7 +91,7 @@ pub fn main() !void {
 }
 
 /// returns the tag's annotation you own and must free
-fn get_tag_annotation(allocator: std.mem.Allocator, tagname: []const u8) ![]const u8 {
+fn get_tag_annotation(io: std.Io, allocator: std.mem.Allocator, tagname: []const u8) ![]const u8 {
     const args = [_][]const u8{
         "git",
         "tag",
@@ -90,12 +100,11 @@ fn get_tag_annotation(allocator: std.mem.Allocator, tagname: []const u8) ![]cons
         tagname,
     };
 
-    const result = try std.process.Child.run(.{
-        .allocator = allocator,
+    const result = try std.process.run(allocator, io, .{
         .argv = &args,
     });
     const return_string = switch (result.term) {
-        .Exited => |code| if (code == 0) result.stdout else result.stderr,
+        .exited => |code| if (code == 0) result.stdout else result.stderr,
         else => result.stderr,
     };
 
@@ -121,60 +130,38 @@ fn renderTemplate(allocator: std.mem.Allocator, template: []const u8, substitute
     return try std.mem.replaceOwned(u8, allocator, s1, "{annotation}", the_anno);
 }
 
-fn sendToDiscordPart(allocator: std.mem.Allocator, url: []const u8, message_json: []const u8) !void {
-    // url
-    const uri = try std.Uri.parse(url);
+fn sendToDiscordPart(io: std.Io, allocator: std.mem.Allocator, url: []const u8, message_json: []const u8) !void {
 
     // client
-    var http_client: std.http.Client = .{ .allocator = allocator };
-    defer http_client.deinit();
+    var http_client: std.http.Client = .{ .allocator = allocator, .io = io };
 
-    var server_header_buffer: [2048]u8 = undefined;
-
-    // request
-    var req = try http_client.open(.POST, uri, .{
-        .server_header_buffer = &server_header_buffer,
-        .extra_headers = &.{
-            .{ .name = "accept", .value = "*/*" },
-            .{ .name = "Content-Type", .value = "application/json" },
-        },
+    const response = try http_client.fetch(.{
+        .location = .{ .url = url },
+        .payload = message_json,
+        .method = .POST,
+        .headers = .{ .content_type = .{ .override = "application/json" } },
+        .keep_alive = false,
     });
-    defer req.deinit();
-
-    req.transfer_encoding = .chunked;
-
-    // connect, send request
-    try req.send();
-
-    // send POST payload
-    try req.writer().writeAll(message_json);
-    try req.finish();
-
-    // wait for response
-    try req.wait();
-    var buffer: [1024]u8 = undefined;
-    _ = try req.readAll(&buffer);
+    if (response.status.class() != .success) {
+        std.debug.print("Discord: {?s}", .{response.status.phrase()});
+        return error.DiscordPostError;
+    }
 }
 
-fn sendToDiscord(allocator: std.mem.Allocator, url: []const u8, message: []const u8) !void {
+fn sendToDiscord(io: std.Io, allocator: std.mem.Allocator, url: []const u8, message: []const u8) !void {
     // json payload
     // max size: 100kB
     const buf: []u8 = try allocator.alloc(u8, 100 * 1024);
     defer allocator.free(buf);
-    var fba = std.heap.FixedBufferAllocator.init(buf);
-    var string = std.ArrayList(u8).init(fba.allocator());
-    try std.json.stringify(.{ .content = message }, .{}, string.writer());
+    var w: std.Io.Writer = .fixed(buf);
+    try std.json.Stringify.value(.{ .content = message }, .{}, &w);
+    const string = w.buffered();
 
     // We need to split shit into max 2000 characters
-    if (string.items.len < 1999) {
-        defer string.deinit();
-        try sendToDiscordPart(allocator, url, string.items);
+    if (string.len < 1999) {
+        try sendToDiscordPart(io, allocator, url, string);
         return;
     }
-
-    // we don't use it anymore
-    string.deinit();
-    fba.reset();
 
     // we can re-use the buf now
 
@@ -187,21 +174,21 @@ fn sendToDiscord(allocator: std.mem.Allocator, url: []const u8, message: []const
         from: usize,
         to: usize,
     };
-    var chunks = std.ArrayList(Desc).init(allocator);
-    defer chunks.deinit();
+    var chunks = std.ArrayList(Desc).empty;
+    defer chunks.deinit(allocator);
     var i: usize = 0;
     var chunk_i: usize = 0;
     var last_newline_index: usize = 0;
     var last_from: usize = 0;
     var in_code_block: bool = false;
 
-    std.debug.print("Needing to split message of size {}.\n", .{message.len});
+    std.debug.print("Needing to split message of size {d}.\n", .{message.len});
     while (true) {
         if (chunk_i > SPLIT_THRESHOLD) {
             // start a new chunk
             // we assume, there was a newline in 1990 bytes
             // try chunks.append(message[last_newline_index..i]);
-            try chunks.append(.{ .from = last_from, .to = last_newline_index });
+            try chunks.append(allocator, .{ .from = last_from, .to = last_newline_index });
             chunk_i = 0;
             last_from = last_newline_index + 1;
             i = last_from;
@@ -260,7 +247,7 @@ fn sendToDiscord(allocator: std.mem.Allocator, url: []const u8, message: []const
         if (i >= message.len) {
             // push last part
             // try chunks.append(message[last_newline_index..i]);
-            try chunks.append(.{ .from = last_from, .to = i });
+            try chunks.append(allocator, .{ .from = last_from, .to = i });
             break;
         }
     }
@@ -284,19 +271,20 @@ fn sendToDiscord(allocator: std.mem.Allocator, url: []const u8, message: []const
     while (it < chunks.items.len) {
         const desc = chunks.items[it];
         const part = message[desc.from..desc.to];
-        fba.reset();
-        var part_string = std.ArrayList(u8).init(fba.allocator());
-        defer part_string.deinit();
-        try std.json.stringify(.{ .content = part }, .{}, part_string.writer());
-        std.debug.print("SENDING PART {} / {}: ... ", .{ it, chunks.items.len });
-        try sendToDiscordPart(allocator, url, part_string.items);
+
+        var ww: std.Io.Writer = .fixed(buf);
+        try std.json.Stringify.value(.{ .content = part }, .{}, &ww);
+        const part_string = ww.buffered();
+
+        std.debug.print("SENDING PART {d} / {d}: ... ", .{ it, chunks.items.len });
+        try sendToDiscordPart(io, allocator, url, part_string);
         std.debug.print("done!\n", .{});
         it += 1;
     }
 }
 
-fn command_announce(allocator: std.mem.Allocator, tag: []const u8) !void {
-    const annotation = try get_tag_annotation(allocator, tag);
+fn command_announce(io: std.Io, allocator: std.mem.Allocator, url: []const u8, tag: []const u8) !void {
+    const annotation = try get_tag_annotation(io, allocator, tag);
     defer allocator.free(annotation);
 
     const announcement = try renderTemplate(allocator, RELEASE_ANNOUNCEMENT_TEMPLATE, .{
@@ -306,16 +294,14 @@ fn command_announce(allocator: std.mem.Allocator, tag: []const u8) !void {
 
     // std.debug.print("{s}\n", .{announcement});
     defer allocator.free(announcement);
-    const url = try std.process.getEnvVarOwned(allocator, "WEBHOOK_URL");
-    defer allocator.free(url);
-    sendToDiscord(allocator, url, announcement) catch |err| {
+    sendToDiscord(io, allocator, url, announcement) catch |err| {
         std.debug.print("HTTP ERROR: {any}\n", .{err});
         std.process.exit(1);
     };
 }
 
-fn command_releasenotes(allocator: std.mem.Allocator, tag: []const u8) !void {
-    const annotation = try get_tag_annotation(allocator, tag);
+fn command_releasenotes(io: std.Io, allocator: std.mem.Allocator, tag: []const u8) !void {
+    const annotation = try get_tag_annotation(io, allocator, tag);
     defer allocator.free(annotation);
 
     const release_notes = try renderTemplate(allocator, RELEASE_NOTES_TEMPLATE, .{
@@ -323,10 +309,15 @@ fn command_releasenotes(allocator: std.mem.Allocator, tag: []const u8) !void {
         .annotation = annotation,
     });
     defer allocator.free(release_notes);
-    try std.io.getStdOut().writeAll(release_notes);
+
+    var stdout_buffer: [1024]u8 = undefined;
+    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+    const stdout = &stdout_writer.interface;
+    try stdout.writeAll(release_notes);
+    try stdout.flush();
 }
-fn command_update_readme(allocator: std.mem.Allocator, tag: []const u8) !void {
-    const annotation = try get_tag_annotation(allocator, tag);
+fn command_update_readme(io: std.Io, allocator: std.mem.Allocator, tag: []const u8) !void {
+    const annotation = try get_tag_annotation(io, allocator, tag);
     defer allocator.free(annotation);
 
     const update_part = try renderTemplate(allocator, README_UPDATE_TEMPLATE, .{
@@ -336,14 +327,14 @@ fn command_update_readme(allocator: std.mem.Allocator, tag: []const u8) !void {
     defer allocator.free(update_part);
 
     // read the readme
-    const readme = try std.fs.cwd().readFileAlloc(allocator, README_PATH, README_MAX_SIZE);
+    const readme = try std.Io.Dir.cwd().readFileAlloc(io, README_PATH, allocator, .limited(README_MAX_SIZE));
     defer allocator.free(readme);
 
-    var output_file = try std.fs.cwd().createFile(README_PATH, .{});
-    var writer = output_file.writer();
-    defer output_file.close();
-
-    // var writer = std.io.getStdOut().writer();
+    var output_file = try std.Io.Dir.cwd().createFile(io, README_PATH, .{});
+    defer output_file.close(io);
+    var output_buffer: [2048]u8 = undefined;
+    var output_writer = output_file.writer(io, &output_buffer);
+    const writer = &output_writer.interface;
 
     // iterate over lines
     var in_replace_block: bool = false;
@@ -356,11 +347,11 @@ fn command_update_readme(allocator: std.mem.Allocator, tag: []const u8) !void {
             continue;
         }
         if (std.mem.startsWith(u8, line, REPLACE_BEGIN_MARKER)) {
-            _ = try writer.write(REPLACE_BEGIN_MARKER);
-            _ = try writer.write("\n");
-            _ = try writer.write(update_part);
-            _ = try writer.write(REPLACE_END_MARKER);
-            _ = try writer.write("\n");
+            _ = try writer.writeAll(REPLACE_BEGIN_MARKER);
+            _ = try writer.writeByte('\n');
+            _ = try writer.writeAll(update_part);
+            _ = try writer.writeAll(REPLACE_END_MARKER);
+            _ = try writer.writeByte('\n');
             in_replace_block = true;
             continue;
         }
@@ -369,6 +360,7 @@ fn command_update_readme(allocator: std.mem.Allocator, tag: []const u8) !void {
         // returns indices etc
         const output_line = try std.fmt.allocPrint(allocator, "{s}\n", .{line});
         defer allocator.free(output_line);
-        _ = try writer.write(output_line);
+        _ = try writer.writeAll(output_line);
     }
+    try writer.flush(); // don't forget to flush!
 }

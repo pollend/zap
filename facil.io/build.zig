@@ -7,17 +7,24 @@ pub fn build_facilio(
     optimize: std.builtin.OptimizeMode,
     use_openssl: bool,
 ) !*std.Build.Step.Compile {
-    const lib = b.addStaticLibrary(.{
-        .name = "facil.io",
+    const mod = b.addModule("facil.io", .{
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
+    });
+
+    const lib = b.addLibrary(.{
+        .name = "facil.io",
+        .root_module = mod,
+        .linkage = .static,
     });
 
     // Generate flags
-    var flags = std.ArrayList([]const u8).init(std.heap.page_allocator);
-    if (optimize != .Debug) try flags.append("-Os");
-    try flags.append("-Wno-return-type-c-linkage");
-    try flags.append("-fno-sanitize=undefined");
+    var flags = std.ArrayList([]const u8).empty;
+    defer flags.deinit(b.allocator);
+    if (optimize != .Debug) try flags.append(b.allocator, "-Os");
+    try flags.append(b.allocator, "-Wno-return-type-c-linkage");
+    try flags.append(b.allocator, "-fno-sanitize=undefined");
 
     //
     // let's not override malloc from within the lib
@@ -25,24 +32,24 @@ pub fn build_facilio(
     // try flags.append("-DFIO_OVERRIDE_MALLOC");
     //
 
-    try flags.append("-DFIO_HTTP_EXACT_LOGGING");
+    try flags.append(b.allocator, "-DFIO_HTTP_EXACT_LOGGING");
     if (target.result.abi == .musl)
-        try flags.append("-D_LARGEFILE64_SOURCE");
+        try flags.append(b.allocator, "-D_LARGEFILE64_SOURCE");
     if (use_openssl)
-        try flags.append("-DHAVE_OPENSSL -DFIO_TLS_FOUND");
+        try flags.append(b.allocator, "-DHAVE_OPENSSL -DFIO_TLS_FOUND");
 
     // Include paths
-    lib.addIncludePath(b.path(subdir ++ "/."));
-    lib.addIncludePath(b.path(subdir ++ "/lib/facil"));
-    lib.addIncludePath(b.path(subdir ++ "/lib/facil/fiobj"));
-    lib.addIncludePath(b.path(subdir ++ "/lib/facil/cli"));
-    lib.addIncludePath(b.path(subdir ++ "/lib/facil/http"));
-    lib.addIncludePath(b.path(subdir ++ "/lib/facil/http/parsers"));
+    mod.addIncludePath(b.path(subdir ++ "/."));
+    mod.addIncludePath(b.path(subdir ++ "/lib/facil"));
+    mod.addIncludePath(b.path(subdir ++ "/lib/facil/fiobj"));
+    mod.addIncludePath(b.path(subdir ++ "/lib/facil/cli"));
+    mod.addIncludePath(b.path(subdir ++ "/lib/facil/http"));
+    mod.addIncludePath(b.path(subdir ++ "/lib/facil/http/parsers"));
     if (use_openssl)
-        lib.addIncludePath(b.path(subdir ++ "/lib/facil/tls"));
+        mod.addIncludePath(b.path(subdir ++ "/lib/facil/tls"));
 
     // C source files
-    lib.addCSourceFiles(.{
+    mod.addCSourceFiles(.{
         .files = &.{
             subdir ++ "/lib/facil/fio.c",
             subdir ++ "/lib/facil/fio_zig.c",
@@ -58,14 +65,13 @@ pub fn build_facilio(
             subdir ++ "/lib/facil/fiobj/fiobj_hash.c",
             subdir ++ "/lib/facil/fiobj/fiobj_json.c",
             subdir ++ "/lib/facil/fiobj/fiobject.c",
-            subdir ++ "/lib/facil/fiobj/fiobj_mustache.c",
             subdir ++ "/lib/facil/cli/fio_cli.c",
         },
         .flags = flags.items,
     });
 
     if (use_openssl) {
-        lib.addCSourceFiles(.{
+        mod.addCSourceFiles(.{
             .files = &.{
                 subdir ++ "/lib/facil/tls/fio_tls_openssl.c",
                 subdir ++ "/lib/facil/tls/fio_tls_missing.c",
@@ -74,13 +80,10 @@ pub fn build_facilio(
         });
     }
 
-    // link against libc
-    lib.linkLibC();
-
-    // link in libopenssl and libcrypto on demand
+    // link in modopenssl and libcrypto on demand
     if (use_openssl) {
-        lib.linkSystemLibrary("ssl");
-        lib.linkSystemLibrary("crypto");
+        mod.linkSystemLibrary("ssl", .{});
+        mod.linkSystemLibrary("crypto", .{});
     }
 
     b.installArtifact(lib);
